@@ -1,0 +1,302 @@
+{
+  "name": "Meeting Interview Bot",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 1
+            }
+          ]
+        }
+      },
+      "id": "cron-trigger",
+      "name": "Every 1 min",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [-1200, 0]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Build a 2-minute look-ahead window\nconst now = new Date();\nconst soon = new Date(now.getTime() + 2 * 60 * 1000);\nreturn [{ json: { timeMin: now.toISOString(), timeMax: soon.toISOString() } }];"
+      },
+      "id": "build-window",
+      "name": "Build time window",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [-1000, 0]
+    },
+    {
+      "parameters": {
+        "operation": "getAll",
+        "calendar": {
+          "__rl": true,
+          "value": "primary",
+          "mode": "list"
+        },
+        "returnAll": true,
+        "options": {
+          "timeMin": "={{ $json.timeMin }}",
+          "timeMax": "={{ $json.timeMax }}",
+          "singleEvents": true,
+          "orderBy": "startTime"
+        }
+      },
+      "id": "get-calendar-events",
+      "name": "Get Calendar Events",
+      "type": "n8n-nodes-base.googleCalendar",
+      "typeVersion": 1.3,
+      "position": [-800, 0],
+      "credentials": {
+        "googleCalendarOAuth2Api": {
+          "id": "REPLACE_WITH_GCAL_CRED_ID",
+          "name": "Google Calendar account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Keep only events that have a Google Meet link and have not been dispatched yet\nconst out = [];\nfor (const item of $input.all()) {\n  const ev = item.json;\n  const meetUrl = ev.hangoutLink\n    || (ev.conferenceData?.entryPoints || []).find(e => e.entryPointType === 'video' && e.uri?.includes('meet.google.com'))?.uri;\n  if (!meetUrl) continue;\n  out.push({\n    json: {\n      eventId: ev.id,\n      title: ev.summary || 'Untitled meeting',\n      start: ev.start?.dateTime || ev.start?.date,\n      end: ev.end?.dateTime || ev.end?.date,\n      attendees: (ev.attendees || []).map(a => a.email).filter(Boolean),\n      organizer: ev.organizer?.email || null,\n      meetUrl\n    }\n  });\n}\nreturn out;"
+      },
+      "id": "filter-events",
+      "name": "Filter Meet events",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [-600, 0]
+    },
+    {
+      "parameters": {
+        "operation": "get",
+        "documentURL": "={{ 'https://docs.google.com/document/d/' + $vars.QUESTIONS_DOC_ID }}",
+        "options": {}
+      },
+      "id": "read-questions-doc",
+      "name": "Read Questions Doc",
+      "type": "n8n-nodes-base.googleDocs",
+      "typeVersion": 2,
+      "position": [-400, 0],
+      "credentials": {
+        "googleDocsOAuth2Api": {
+          "id": "REPLACE_WITH_GDOCS_CRED_ID",
+          "name": "Google Docs account"
+        }
+      },
+      "notes": "Set the workflow variable QUESTIONS_DOC_ID (Workflow → Variables) to the document ID of your predefined questions doc."
+    },
+    {
+      "parameters": {
+        "jsCode": "// Pull the event from earlier in the run and parse questions out of the doc text.\nconst eventItems = $('Filter Meet events').all();\nconst docItem = $input.first().json;\n\nconst rawText = docItem.content\n  || (docItem.body?.content || [])\n      .map(b => (b.paragraph?.elements || []).map(e => e.textRun?.content || '').join(''))\n      .join('\\n')\n  || '';\n\nconst questions = rawText\n  .split(/\\r?\\n/)\n  .map(l => l.trim())\n  .filter(Boolean)\n  .filter(l => /^([0-9]+[\\.\\)]|[-*•])\\s+/.test(l) || l.endsWith('?'))\n  .map(l => l.replace(/^([0-9]+[\\.\\)]|[-*•])\\s+/, ''));\n\nconst out = [];\nfor (const it of eventItems) {\n  out.push({ json: { ...it.json, questions } });\n}\nreturn out;"
+      },
+      "id": "parse-questions",
+      "name": "Parse questions",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [-200, 0]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://agent:8080/dispatch",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "name": "X-Webhook-Secret",
+              "value": "={{ $vars.N8N_WEBHOOK_SECRET }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"event_id\": \"{{ $json.eventId }}\",\n  \"meeting_title\": {{ JSON.stringify($json.title) }},\n  \"meet_url\": {{ JSON.stringify($json.meetUrl) }},\n  \"start\": {{ JSON.stringify($json.start) }},\n  \"end\": {{ JSON.stringify($json.end) }},\n  \"organizer\": {{ JSON.stringify($json.organizer) }},\n  \"attendees\": {{ JSON.stringify($json.attendees) }},\n  \"questions\": {{ JSON.stringify($json.questions) }},\n  \"callback_url\": \"{{ $vars.N8N_WEBHOOK_URL }}\"\n}",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "id": "dispatch-to-agent",
+      "name": "Dispatch to Agent",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [0, 0],
+      "notes": "Replace URL with public address of the agent service if n8n and agent are not on the same Docker network."
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "meeting-done",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "webhook-done",
+      "name": "Webhook /done",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [-1200, 400],
+      "webhookId": "meeting-done"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "version": 2,
+            "leftValue": "",
+            "caseSensitive": true,
+            "typeValidation": "strict"
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "secret-check",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              },
+              "leftValue": "={{ $json.headers['x-webhook-secret'] }}",
+              "rightValue": "={{ $vars.N8N_WEBHOOK_SECRET }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "auth-check",
+      "name": "Verify secret",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [-1000, 400]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Build a clean Markdown-ish body from the agent payload\nconst p = $input.first().json.body;\nconst lines = [];\nlines.push(`# ${p.meeting_title}`);\nlines.push('');\nlines.push(`**Date:** ${p.start || ''}  `);\nlines.push(`**Organizer:** ${p.organizer || ''}  `);\nlines.push(`**Attendees:** ${(p.attendees || []).join(', ')}  `);\nlines.push(`**Meet URL:** ${p.meet_url || ''}`);\nlines.push('');\nlines.push('## Summary');\nlines.push(p.summary || '_(no summary)_');\nlines.push('');\nlines.push('## Q & A');\nfor (const qa of (p.qa || [])) {\n  lines.push(`### ${qa.question}`);\n  lines.push(qa.answer || '_(no answer captured)_');\n  lines.push('');\n}\nlines.push('## Full Transcript');\nfor (const t of (p.transcript || [])) {\n  lines.push(`**${t.speaker}** (${t.ts}): ${t.text}`);\n}\nconst title = `[Interview Notes] ${p.meeting_title} — ${(p.start || '').slice(0,10)}`;\nreturn [{ json: { title, body: lines.join('\\n'), payload: p } }];"
+      },
+      "id": "format-doc",
+      "name": "Format notes",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [-800, 400]
+    },
+    {
+      "parameters": {
+        "operation": "create",
+        "title": "={{ $json.title }}",
+        "folderId": {
+          "__rl": true,
+          "value": "={{ $vars.NOTES_FOLDER_ID }}",
+          "mode": "id"
+        },
+        "options": {}
+      },
+      "id": "create-notes-doc",
+      "name": "Create Notes Doc",
+      "type": "n8n-nodes-base.googleDocs",
+      "typeVersion": 2,
+      "position": [-600, 400],
+      "credentials": {
+        "googleDocsOAuth2Api": {
+          "id": "REPLACE_WITH_GDOCS_CRED_ID",
+          "name": "Google Docs account"
+        }
+      },
+      "notes": "Set workflow variable NOTES_FOLDER_ID to the Drive folder ID where new notes docs should land."
+    },
+    {
+      "parameters": {
+        "operation": "update",
+        "documentURL": "={{ $json.documentId }}",
+        "actionsUi": {
+          "actionFields": [
+            {
+              "action": "insert",
+              "text": "={{ $('Format notes').first().json.body }}",
+              "index": 1
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "write-doc-body",
+      "name": "Write doc body",
+      "type": "n8n-nodes-base.googleDocs",
+      "typeVersion": 2,
+      "position": [-400, 400],
+      "credentials": {
+        "googleDocsOAuth2Api": {
+          "id": "REPLACE_WITH_GDOCS_CRED_ID",
+          "name": "Google Docs account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\n  \"ok\": true,\n  \"doc_id\": \"{{ $('Create Notes Doc').first().json.documentId }}\",\n  \"doc_url\": \"https://docs.google.com/document/d/{{ $('Create Notes Doc').first().json.documentId }}/edit\"\n}",
+        "options": {}
+      },
+      "id": "respond-ok",
+      "name": "Respond OK",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [-200, 400]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseCode": 401,
+        "responseBody": "={\n  \"ok\": false,\n  \"error\": \"invalid secret\"\n}",
+        "options": {}
+      },
+      "id": "respond-unauth",
+      "name": "Respond 401",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [-1000, 600]
+    }
+  ],
+  "connections": {
+    "Every 1 min": {
+      "main": [[{ "node": "Build time window", "type": "main", "index": 0 }]]
+    },
+    "Build time window": {
+      "main": [[{ "node": "Get Calendar Events", "type": "main", "index": 0 }]]
+    },
+    "Get Calendar Events": {
+      "main": [[{ "node": "Filter Meet events", "type": "main", "index": 0 }]]
+    },
+    "Filter Meet events": {
+      "main": [[{ "node": "Read Questions Doc", "type": "main", "index": 0 }]]
+    },
+    "Read Questions Doc": {
+      "main": [[{ "node": "Parse questions", "type": "main", "index": 0 }]]
+    },
+    "Parse questions": {
+      "main": [[{ "node": "Dispatch to Agent", "type": "main", "index": 0 }]]
+    },
+    "Webhook /done": {
+      "main": [[{ "node": "Verify secret", "type": "main", "index": 0 }]]
+    },
+    "Verify secret": {
+      "main": [
+        [{ "node": "Format notes", "type": "main", "index": 0 }],
+        [{ "node": "Respond 401", "type": "main", "index": 0 }]
+      ]
+    },
+    "Format notes": {
+      "main": [[{ "node": "Create Notes Doc", "type": "main", "index": 0 }]]
+    },
+    "Create Notes Doc": {
+      "main": [[{ "node": "Write doc body", "type": "main", "index": 0 }]]
+    },
+    "Write doc body": {
+      "main": [[{ "node": "Respond OK", "type": "main", "index": 0 }]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "tags": []
+}

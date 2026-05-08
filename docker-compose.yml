@@ -1,0 +1,22 @@
+services:
+  agent:
+    build: ./livekit-agent
+    container_name: meeting-bot-agent
+    env_file: .env
+    ports:
+      - "${AGENT_PORT:-8080}:8080"
+    shm_size: "2gb"
+    cap_add:
+      - SYS_ADMIN
+    restart: unless-stopped
+    volumes:
+      - ./livekit-agent/google_auth.json:/app/google_auth.json:ro
+
+# For production with a co-located n8n, attach to the n8n network:
+#
+# networks:
+#   default:
+#     name: n8n_default
+#     external: true
+#
+# For local-only testing on Mac, leave the networks block off (default).
